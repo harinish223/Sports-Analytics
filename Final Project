@@ -1,0 +1,1064 @@
+---
+title: "The Impact of Possession Context on Shot Success in NBA Play-by-Play Data"
+
+author:
+  - name: Hariharan Manikandamurthy
+  - name: Saahil Lathi
+  - name: Vivaan Shroff
+
+format:
+  pdf:
+    geometry: margin=0.5in
+    fontsize: 10pt
+    classoption:
+      - compact
+
+header-includes:
+  - \setlength{\parskip}{0pt}
+  - \setlength{\parindent}{0pt}
+
+execute: 
+  echo: false
+  message: false
+  warning: false
+  include: false
+
+editor: visual
+---
+
+\section{Introduction}
+
+Shot-making is a fundamental component of basketball performance, yet the factors that influence success extend beyond the shot itself. The sequence of events leading up to a shot can shape both its quality and the defensive context in which it is taken. For example, shots following turnovers or offensive rebounds often occur in less organized defensive settings, while those following fouls or stoppages tend to occur in more structured situations.
+
+In this project, we investigate the following question: \textit{How does the type of the immediately preceding event influence the probability that the next shot is made in NBA play-by-play data?} Understanding this relationship provides insight into how game context and possession dynamics affect scoring efficiency.
+
+To address this, we construct a dataset of shot attempts from NBA play-by-play data and link each shot to the event that occurred immediately prior. We then fit statistical models to estimate shot success as a function of shot characteristics and preceding events.
+
+We explore three complementary methods and compare their insights in addressing this question.
+
+## Data and Preprocessing
+
+```{r, echo=FALSE}
+library(hoopR)
+library(tidyverse)
+library(knitr)
+
+pbp_df <- load_nba_pbp(seasons = 2025)
+```
+
+```{r}
+nba_pbp_df <- pbp_df %>%
+  select(
+    game_id,
+    game_play_number,
+    sequence_number,
+    period_number,
+    clock_display_value,
+    type_text,
+    text,
+    shooting_play,
+    scoring_play,
+    score_value,
+    coordinate_x,
+    coordinate_y,
+    athlete_id_1,
+    athlete_id_2
+  ) %>%
+  arrange(game_id, sequence_number)
+```
+
+```{r}
+nba_pbp_df <- nba_pbp_df %>%
+  arrange(game_id, sequence_number) %>%
+  group_by(game_id) %>%
+  mutate(prev_event = lag(type_text)) %>%
+  ungroup()
+
+shots_df <- nba_pbp_df %>%
+  filter(shooting_play == TRUE) %>%
+  mutate(
+    made = ifelse(scoring_play == TRUE & score_value > 0, 1, 0)
+  )
+
+shots_df <- shots_df %>%
+  rename(
+    shooter_id = athlete_id_1,
+    passer_id = athlete_id_2
+  )
+
+shots_df <- shots_df %>%
+  filter(!grepl("Free Throw", type_text))
+
+shots_df <- shots_df %>%
+  mutate(prev_is_shot = grepl("Shot|Layup|Dunk", prev_event))
+
+shots_df <- shots_df %>%
+  mutate(prev_event_group = case_when(
+    
+    # Offensive rebound → second chance shots
+    grepl("Offensive Rebound", prev_event) |
+      grepl("Putback", type_text) ~ "Off_Reb",
+    
+    # Defensive rebound → transition start
+    grepl("Defensive Rebound", prev_event) ~ "Def_Reb",
+    
+    # Turnovers (all variants)
+    grepl("Turnover", prev_event) ~ "Turnover",
+    
+    # Fouls / stoppage events
+    grepl("Foul", prev_event) ~ "Foul",
+    
+    grepl("Shot|Layup|Dunk", prev_event) ~ "Prev_Shot",
+    
+    # Default baseline (half-court / normal play)
+    TRUE ~ "Other"
+  ))
+
+shots_df <- shots_df %>%
+  mutate(
+    assisted = ifelse(!is.na(passer_id), 1, 0)
+  )
+
+shots_df <- shots_df %>%
+mutate(
+dist_hoop1 = sqrt((coordinate_x - 41.75)^2 + coordinate_y^2),
+dist_hoop2 = sqrt((coordinate_x + 41.75)^2 + coordinate_y^2),
+shot_distance = pmin(dist_hoop1, dist_hoop2)
+)
+```
+
+We use play-by-play data from the 2025 NBA season obtained through the \texttt{hoopR} package. The dataset includes detailed information on each in-game event, such as event type, player involvement, shot outcomes, and court coordinates. After filtering, the dataset contains approximately 215,000 shot attempts.
+
+We restrict attention to non-free-throw shooting plays and define a binary outcome $Y_i$, where $Y_i = 1$ if the shot is made and $Y_i = 0$ otherwise. Shot distance is computed as the Euclidean distance from the basket using court coordinates, and an indicator for assisted shots is constructed based on the presence of a recorded passer.
+
+To capture possession context, we assign each shot a preceding event by lagging the play-by-play sequence within each game. Events are grouped into categories including turnovers, offensive rebounds, defensive rebounds, previous shots, fouls, and a baseline “other” group.
+
+Additional preprocessing includes ordering events chronologically within games and removing observations with missing or invalid values, ensuring the dataset is suitable for modeling.
+
+## Exploratory Data Analysis
+
+We conduct exploratory data analysis to gain insights into the dataset and to inform each of our modeling approaches. Specifically, we present three key exploratory analyses for this project.
+
+```{r, fig.cap="Shot Success Rate by Distance", include = TRUE, message=FALSE}
+#| fig-width: 4
+#| fig-height: 3
+
+ggplot(shots_df, aes(x = shot_distance, y = made)) +
+  geom_smooth(method = "gam", method.args = list(family = "binomial")) +
+  labs(x = "Shot Distance", y = "Make Probability")
+```
+
+In Figure 1 we examine the relationship between shot distance and shot success. The graph above shows the estimated probability of a made shot as a function of distance using a smooth curve.
+
+We observe a strongly nonlinear relationship, with make probability declining sharply near the basket and more gradually at longer distances. This suggests that a simple linear specification is insufficient, motivating the use of flexible functional forms such as splines.
+
+We also examine how shot success varies across preceding event types, finding higher make rates following turnovers and offensive rebounds. Additionally, shot distance distributions differ across events, indicating that certain possession types lead to systematically different shot locations.
+
+Overall, these findings support incorporating nonlinear distance effects, preceding event indicators, and their interactions in our modeling framework.
+
+```{r, fig.cap = "Distribution of shot attempts across preceding event types", include = TRUE}
+#| fig-width: 4
+#| fig-height: 3
+
+shots_df %>%
+  count(prev_event_group) %>%
+  ggplot(aes(x = prev_event_group, y = n)) +
+  geom_col(fill = "blue")+
+  labs(x = "Previous Event", y = "Number of Shots")
+```
+
+Figure 2 shows the distribution of shots across preceding event types. We observe substantial variation in the number of shots generated by each event, with previous shot and defensive rebound events occurring most frequently, while fouls are relatively rare.
+
+This imbalance in sample sizes suggests that estimates for less frequent events may be more variable and less stable. In contrast, more common events provide more reliable estimates due to larger sample sizes. These differences motivate the use of resampling-based methods, such as bootstrapping at the game level, to appropriately quantify uncertainty across event groups.
+
+Overall, this distribution highlights the importance of accounting for sample size when comparing shot success across different possession contexts.
+
+```{r, fig.cap = "Distribution of shot success rates across passers with sufficient sample sizes", include=TRUE}
+#| fig-width: 4
+#| fig-height: 3
+
+shots_df %>%
+  group_by(passer_id) %>%
+  summarize(
+    make_rate = mean(made),
+    n = n()
+  ) %>%
+  filter(n > 50) %>%  # remove small sample players
+  ggplot(aes(x = make_rate)) +
+  geom_histogram(binwidth = 0.05, fill = "darkgreen") +
+  labs(x = "Passer Make Rate", y = "Count")
+```
+
+Figure 3 shows a histogram of the distribution of shot success rates across passers with a sufficient number of attempts. We observe that most passers cluster toward higher make rates, reflecting that many assisted shots tend to be high-quality opportunities.
+
+While there is some variation across players, the spread in make rates is relatively moderate, with most values concentrated within a fairly narrow range. This suggests that differences in shot success may not be driven primarily by individual passer ability, but rather by the context in which shots occur.
+
+These patterns motivate the use of a multilevel modeling approach, which allows us to separate player-specific effects from broader contextual factors while accounting for variability across passers.
+
+# Model 1
+
+## Methods: Logistic Regression for Shot Success (Hari)
+
+To model the probability that a shot is made, we use a logistic regression framework appropriate for a binary outcome. Let $Y_i$ denote whether shot $i$ is successful, where $Y_i = 1$ if the shot is made and $Y_i = 0$ otherwise. We assume $$Y_i \sim \text{Bernoulli}(p_i)$$
+
+where $p_i = P(Y_i = 1 \mid X_i)$ is the probability of a made shot given contextual features.
+
+$$\log\left(\frac{p_i}{1 - p_i}\right) = f(d_i) + E_i + A_i + T_i$$
+
+where $d_i$ is shot distance, $E_i$ represents the type of preceding event, $A_i$ indicates whether the shot was assisted, and $T_i$ denotes shot type.
+
+We begin with a baseline model including shot distance, the type of the immediately preceding event, and whether the shot was assisted. To address potential misspecification, we extend this model in several steps. First, we replace the linear effect of shot distance with a natural spline to allow for a nonlinear relationship between distance and shot success. This is motivated by the fact that shot difficulty does not change linearly with distance, particularly near the basket. Next, we include interactions between shot distance and preceding event type to allow the effect of game context to vary across shot distances. Finally, we incorporate shot type (e.g., at-rim, midrange, three-point) to better control for shot difficulty and reduce confounding, particularly in the interpretation of assisted shots.
+
+The final model includes nonlinear shot distance effects, event type indicators, their interactions, assist status, and shot type. This specification allows us to isolate the effect of the preceding event while controlling for key aspects of shot quality and offensive context.
+
+This modeling approach relies on several assumptions. We assume that shot outcomes follow a Bernoulli distribution and that the log-odds of success are a smooth function of the predictors. We also assume conditional independence of shots given the included covariates, although we acknowledge that shots within the same game may be correlated.
+
+To evaluate model performance, we use cross-validation at the game level to account for within-game dependence, ensuring that all shots from a given game are assigned to the same fold. Predictive accuracy is assessed using the Brier score, which measures the mean squared difference between observed outcomes and predicted probabilities. In addition, we assess calibration by comparing predicted probabilities to observed shot success rates across probability bins.
+
+The uncertainty in our model estimates is quantified using standard errors obtained from the fitted logistic regression model. These standard errors allow us to construct approximate confidence intervals for the model coefficients and assess the statistical significance of predictors.
+
+This approach relies on the assumption that observations are independent given the covariates. However, in the context of sports data, shots within the same game may exhibit dependence. While this may lead to some underestimation of uncertainty, the large sample size in our dataset provides stable coefficient estimates.
+
+Additionally, we partially account for the dependence structure in the data by performing cross-validation at the game level when evaluating model performance. Overall, standard errors provide a reasonable and interpretable measure of uncertainty for our analysis.
+
+```{r, message = FALSE}
+nba_pbp_df <- pbp_df %>%
+  select(
+    game_id,
+    game_play_number,
+    sequence_number,
+    period_number,
+    clock_display_value,
+    type_text,
+    text,
+    shooting_play,
+    scoring_play,
+    score_value,
+    coordinate_x,
+    coordinate_y,
+    athlete_id_1,
+    athlete_id_2
+  ) %>%
+  arrange(game_id, sequence_number)
+```
+
+```{r, message = FALSE}
+nba_pbp_df <- nba_pbp_df %>%
+  arrange(game_id, sequence_number) %>%
+  group_by(game_id) %>%
+  mutate(prev_event = lag(type_text)) %>%
+  ungroup()
+
+shots_df <- nba_pbp_df %>%
+  filter(shooting_play == TRUE) %>%
+  mutate(
+    made = ifelse(scoring_play == TRUE & score_value > 0, 1, 0)
+  )
+
+shots_df <- shots_df %>%
+  rename(
+    shooter_id = athlete_id_1,
+    passer_id = athlete_id_2
+  )
+
+shots_df <- shots_df %>%
+  filter(!grepl("Free Throw", type_text))
+
+shots_df <- shots_df %>%
+  mutate(prev_is_shot = grepl("Shot|Layup|Dunk", prev_event))
+
+shots_df <- shots_df %>%
+  mutate(prev_event_group = case_when(
+    
+    # Offensive rebound → second chance shots
+    grepl("Offensive Rebound", prev_event) |
+      grepl("Putback", type_text) ~ "Off_Reb",
+    
+    # Defensive rebound → transition start
+    grepl("Defensive Rebound", prev_event) ~ "Def_Reb",
+    
+    # Turnovers (all variants)
+    grepl("Turnover", prev_event) ~ "Turnover",
+    
+    # Fouls / stoppage events
+    grepl("Foul", prev_event) ~ "Foul",
+    
+    grepl("Shot|Layup|Dunk", prev_event) ~ "Prev_Shot",
+    
+    # Default baseline (half-court / normal play)
+    TRUE ~ "Other"
+  ))
+
+shots_df <- shots_df %>%
+  mutate(
+    assisted = ifelse(!is.na(passer_id), 1, 0)
+  )
+
+shots_df <- shots_df %>%
+mutate(
+dist_hoop1 = sqrt((coordinate_x - 41.75)^2 + coordinate_y^2),
+dist_hoop2 = sqrt((coordinate_x + 41.75)^2 + coordinate_y^2),
+shot_distance = pmin(dist_hoop1, dist_hoop2)
+)
+
+```
+
+```{r, message = FALSE}
+shots_df <- shots_df %>%
+  mutate(
+    prev_event_group = relevel(as.factor(prev_event_group), ref = "Other"),
+    assisted = as.factor(assisted)
+  )
+
+model1 <- glm(
+  made ~ shot_distance + prev_event_group + assisted,
+  data = shots_df,
+  family = binomial()
+)
+```
+
+```{r, message = FALSE}
+library(splines)
+
+model2 <- glm(
+  made ~ ns(shot_distance, df = 4) + prev_event_group + assisted,
+  data = shots_df,
+  family = binomial()
+)
+
+summary(model2)
+
+AIC(model1, model2)
+anova(model1, model2, test = "Chisq")
+```
+
+```{r, message = FALSE}
+model3 <- glm(
+  made ~ ns(shot_distance, df = 4) * prev_event_group + assisted,
+  data = shots_df,
+  family = binomial()
+)
+
+summary(model3)
+
+AIC(model2, model3)
+
+anova(model2, model3, test = "Chisq")
+```
+
+```{r, message = FALSE}
+shots_df <- shots_df %>%
+  mutate(
+    shot_type = case_when(
+  grepl("3-pt|three point", text, ignore.case = TRUE) ~ "3PT",
+  grepl("layup|dunk|tip|alley oop", text, ignore.case = TRUE) ~ "At_Rim",
+  TRUE ~ "Midrange"
+),
+    shot_type = relevel(as.factor(shot_type), ref = "Midrange")
+  )
+
+model4 <- glm(
+  made ~ ns(shot_distance, df = 4) * prev_event_group + assisted + shot_type,
+  data = shots_df,
+  family = binomial()
+)
+
+summary(model4)
+AIC(model3, model4)
+```
+
+## Results: Logistic Regression Model (Hari)
+
+```{r, include = TRUE, message = FALSE}
+library(broom)
+library(dplyr)
+library(knitr)
+
+model_table <- tidy(model4) %>%
+  filter(!grepl("ns\\(", term)) %>%
+  mutate(
+    odds_ratio = exp(estimate),
+    pct_change = (odds_ratio - 1) * 100
+  ) %>%
+  select(term, estimate, odds_ratio, pct_change)
+
+model_table <- model_table %>%
+  mutate(
+    odds_ratio = round(odds_ratio, 3),
+    pct_change = round(pct_change, 2)
+  )
+
+model_table <- model_table %>%
+  mutate(
+    term = case_when(
+      term == "(Intercept)" ~ "Intercept",
+      term == "shot_distance" ~ "Shot Distance",
+      term == "prev_event_groupDef_Reb" ~ "Defensive Rebound",
+      term == "prev_event_groupOff_Reb" ~ "Offensive Rebound",
+      term == "prev_event_groupTurnover" ~ "Turnover",
+      term == "prev_event_groupFoul" ~ "Foul",
+      term == "prev_event_groupPrev_Shot" ~ "Previous Shot",
+      term == "assisted1" ~ "Assisted Shot",
+      TRUE ~ term
+    )
+  )
+
+kable(
+  model_table,
+  digits = 3,
+)
+```
+
+We find that the type of the immediately preceding event has a substantial and statistically significant impact on shot success, even after controlling for shot distance, shot type, and assist status.
+
+Shot distance exhibits a strong nonlinear relationship with shot success, with the probability of a made shot decreasing sharply as distance from the basket increases. Additionally, shot type plays a significant role, with three-point attempts being substantially less likely to be made compared to midrange shots, reflecting differences in shot difficulty and scoring context. These results highlight the importance of controlling for shot quality when evaluating contextual effects.
+
+Table 1 summarizes the estimated effects of key predictors in the final model. After accounting for shot characteristics, preceding events remain highly informative. In particular, shots following turnovers are associated with a large increase in the likelihood of success, with odds of a made shot more than three times higher relative to baseline possessions. Similarly, shots following offensive rebounds show a strong positive effect, reflecting the high-quality nature of second-chance opportunities near the basket. Defensive rebounds and previous shot events are associated with more moderate increases in shot success, while fouls show little to no effect.
+
+To assess predictive performance and quantify uncertainty, we conducted 5-fold cross-validation at the game level and evaluated the model using the Brier score. We also examined a calibration plot to verify that predicted probabilities align well with observed outcomes.
+
+```{r, include=TRUE, message = FALSE}
+library(tidyverse)
+library(purrr)
+library(splines)
+
+set.seed(460)
+
+game_ids <- unique(shots_df$game_id)
+
+K <- 5
+
+fold_ids <- sample(rep(1:K, length.out = length(game_ids)))
+
+fold_df <- tibble(
+  game_id = game_ids,
+  fold = fold_ids
+)
+
+shots_cv <- shots_df %>%
+  left_join(fold_df, by = "game_id")
+
+cv_results <- map_dfr(1:K, function(k) {
+  
+  train_data <- shots_cv %>% filter(fold != k)
+  test_data  <- shots_cv %>% filter(fold == k)
+  
+  model <- glm(
+    made ~ ns(shot_distance, df = 4) * prev_event_group + assisted + shot_type,
+    data = train_data,
+    family = binomial()
+  )
+  
+  preds <- predict(model, newdata = test_data, type = "response")
+  
+  brier <- mean((test_data$made - preds)^2)
+  
+  tibble(
+    fold = k,
+    brier = brier
+  )
+})
+
+mean_brier <- mean(cv_results$brier)
+se_brier <- sd(cv_results$brier) / sqrt(K)
+
+cv_summary <- tibble(
+  Metric = c("Mean Brier Score", "Standard Error"),
+  Value = c(mean_brier, se_brier)
+)
+
+cv_summary %>%
+  mutate(Value = round(Value, 4)) %>%
+  kable(caption = "Cross-Validated Brier Score")
+```
+
+From Table 2 we can see that t he model achieves a cross-validated Brier score of 0.1576 (SE = 0.0005), indicating strong predictive performance and accurate probability estimates.
+
+```{r, include=TRUE, fig.cap="Calibration Plot", message = FALSE}
+library(ggplot2)
+
+preds <- predict(model4, newdata = shots_df, type = "response")
+
+calib_df <- shots_df %>%
+  mutate(pred = preds) %>%
+  mutate(bin = cut(pred, breaks = seq(0,1,0.1))) %>%
+  group_by(bin) %>%
+  summarize(
+    mean_pred = mean(pred),
+    obs = mean(made),
+    n = n()
+  )
+
+ggplot(calib_df, aes(mean_pred, obs)) +
+  geom_point() +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  labs(title = "Calibration Plot", x = "Predicted", y = "Observed")
+```
+
+From Figure 1 we can see that the calibration plot suggests that the model’s predicted probabilities are reasonably aligned with observed shot success rates, though deviations from the 45-degree reference line are evident. While predictions in the mid-range of probabilities show closer agreement with observed outcomes, the model exhibits noticeable miscalibration at both lower and higher probability ranges.
+
+In particular, some points lie above or below the reference line, indicating instances of overprediction and underprediction. These deviations are likely influenced by variability in the data and fewer observations in certain probability bins. Overall, the model demonstrates moderate calibration, though there is room for improvement in accurately estimating extreme probabilities.
+
+Overall, these results demonstrate that possession context plays a meaningful role in shaping shot success beyond traditional measures of shot difficulty, with events such as turnovers and offensive rebounds creating more favorable scoring opportunities, particularly at shorter distances.
+
+# Model 2
+
+## Methods: Multilevel Model (Saahil Lathi)
+
+To investigate whether players differ in their ability to generate high-quality shot opportunities following different possession events, I used a multilevel linear model with expected points as the outcome variable. To calculate expected points, I used a logistic regression model that estimates the probability a shot is made based on shot distance and the preceding possession event, then multiplied this probability by the point value of each shot. This allows us to focus on shot quality rather than realized outcomes.
+
+The model is:
+
+$$
+xP_i = \mu + \alpha_{j[i]} + \epsilon_i
+$$
+
+where:
+
+-   $xP_i$ is the expected points of shot $i$,
+-   $\mu$ is the overall league-average shot quality,
+-   $\alpha_{j[i]}$ is a random effect for passer $j$,
+-   $\epsilon_i$ is the residual error term.
+
+We assume:
+
+$$
+\alpha_j \sim \mathcal{N}(0, \sigma^2_{\text{passer}}), \quad \epsilon_i \sim \mathcal{N}(0, \sigma^2)
+$$
+
+The multilevel model assumes passer-level effects are normally distributed around zero, shot-level residuals are normally distributed with constant variance, and observations are independent conditional on passer effects. We also assume expected points is a reasonable estimate for shot quality.
+
+A multilevel approach is appropriate because shots are nested within passers, allowing us to isolate player-level contributions while accounting for repeated observations. The model uses partial pooling to shrink estimates for low-sample players toward the mean, improving stability and reducing overinterpretation. This directly aligns with our goal of assessing whether shot quality is driven by player ability or possession context.
+
+We evaluate the model using variance decomposition and the intraclass correlation coefficient ICC to measure the share of variation attributable to passer effects. We also compare model-based estimates to raw averages to assess how partial pooling improves stability. These methods are appropriate because they determine whether player-level effects meaningfully contribute to variation in shot quality.
+
+Uncertainty is quantified through the conditional variance of the random effects to construct approximate 95% confidence intervals. Partial pooling further reflects uncertainty by shrinking less reliable estimates toward the mean.
+
+This model is limited to observed assisted shot opportunities and does not account for all passes, off-ball movement, defensive pressure, shooter ability, or team effects.
+
+## Results — Saahil Lathi
+
+```{r, include = TRUE}
+#| echo: false
+#| message: false
+#| warning: false
+library(hoopR)
+library(tidyverse)
+
+pbp_df <- load_nba_pbp(seasons = 2025)
+```
+
+```{r, message = FALSE, include = TRUE}
+#| echo: false
+nba_pbp_df <- pbp_df %>%
+  select(
+    game_id,
+    game_play_number,
+    sequence_number,
+    period_number,
+    clock_display_value,
+    type_text,
+    text,
+    shooting_play,
+    scoring_play,
+    score_value,
+    coordinate_x,
+    coordinate_y,
+    athlete_id_1,
+    athlete_id_2
+  ) %>%
+  arrange(game_id, sequence_number)
+```
+
+```{r, message = FALSE, include = TRUE}
+#| echo: false
+nba_pbp_df <- nba_pbp_df %>%
+  arrange(game_id, sequence_number) %>%
+  group_by(game_id) %>%
+  mutate(prev_event = lag(type_text)) %>%
+  ungroup()
+
+shots_df <- nba_pbp_df %>%
+  filter(shooting_play == TRUE) %>%
+  mutate(
+    made = ifelse(scoring_play == TRUE & score_value > 0, 1, 0)
+  )
+
+shots_df <- shots_df %>%
+  rename(
+    shooter_id = athlete_id_1,
+    passer_id = athlete_id_2
+  )
+
+shots_df <- shots_df %>%
+  filter(!grepl("Free Throw", type_text))
+
+shots_df <- shots_df %>%
+  mutate(prev_is_shot = grepl("Shot|Layup|Dunk", prev_event))
+
+shots_df <- shots_df %>%
+  mutate(prev_event_group = case_when(
+    
+    # Offensive rebound → second chance shots
+    grepl("Offensive Rebound", prev_event) |
+      grepl("Putback", type_text) ~ "Off_Reb",
+    
+    # Defensive rebound → transition start
+    grepl("Defensive Rebound", prev_event) ~ "Def_Reb",
+    
+    # Turnovers (all variants)
+    grepl("Turnover", prev_event) ~ "Turnover",
+    
+    # Fouls / stoppage events
+    grepl("Foul", prev_event) ~ "Foul",
+    
+    grepl("Shot|Layup|Dunk", prev_event) ~ "Prev_Shot",
+    
+    # Default baseline (half-court / normal play)
+    TRUE ~ "Other"
+  ))
+
+shots_df <- shots_df %>%
+  mutate(
+    assisted = ifelse(!is.na(passer_id), 1, 0)
+  )
+
+shots_df <- shots_df %>%
+mutate(
+dist_hoop1 = sqrt((coordinate_x - 41.75)^2 + coordinate_y^2),
+dist_hoop2 = sqrt((coordinate_x + 41.75)^2 + coordinate_y^2),
+shot_distance = pmin(dist_hoop1, dist_hoop2)
+)
+
+```
+
+```{r, message = FALSE}
+#| echo: false
+shots_model_df <- shots_df %>%
+  filter(
+    abs(coordinate_x) < 100,
+    abs(coordinate_y) < 100,
+    !is.na(shot_distance),
+    !is.na(made),
+    !is.na(prev_event_group),
+    !is.na(shooter_id)
+  ) %>%
+  mutate(
+    shot_type = case_when(
+      grepl("three point|3-point", text, ignore.case = TRUE) ~ "3PT",
+      grepl("layup|dunk|tip shot|alley oop", text, ignore.case = TRUE) ~ "At_Rim",
+      TRUE ~ "Midrange"
+    ),
+    shot_value = ifelse(shot_type == "3PT", 3, 2),
+    prev_event_group = relevel(as.factor(prev_event_group), ref = "Other"),
+    assisted = as.factor(assisted),
+    shot_type = relevel(as.factor(shot_type), ref = "Midrange"),
+    shooter_id = as.factor(shooter_id),
+    passer_id = as.factor(passer_id)
+  ) %>%
+  select(
+    game_id,
+    game_play_number,
+    sequence_number,
+    period_number,
+    clock_display_value,
+    type_text,
+    text,
+    shooter_id,
+    passer_id,
+    made,
+    assisted,
+    prev_event,
+    prev_event_group,
+    coordinate_x,
+    coordinate_y,
+    shot_distance,
+    shot_type,
+    shot_value
+  )
+
+shots_df <- shots_df %>%
+  mutate(
+    passer_name = str_extract(text, "(?<=\\().*?(?= assists)")
+  )
+
+passer_lookup <- shots_df %>%
+  filter(!is.na(passer_id), !is.na(passer_name)) %>%
+  distinct(passer_id, passer_name)
+
+passer_model_df <- shots_model_df %>%
+  filter(assisted == 1, !is.na(passer_id)) %>%
+  group_by(passer_id) %>%
+  filter(n() >= 20) %>%
+  ungroup()
+```
+
+```{r, message = FALSE}
+#| echo: false
+model_xp <- glm(
+  made ~ shot_distance  + prev_event_group,
+  data = shots_model_df,
+  family = binomial
+)
+```
+
+```{r, message = FALSE}
+#| echo: false
+shots_model_df <- shots_model_df %>%
+  mutate(
+    p_make = predict(model_xp, newdata = shots_model_df, type = "response"),
+    xP = p_make * shot_value
+  )
+```
+
+```{r, message = FALSE}
+#| echo: false
+passer_model_df <- shots_model_df %>%
+  filter(assisted == 1, !is.na(passer_id)) %>%
+  group_by(passer_id) %>%
+  filter(n() >= 20) %>%
+  ungroup()
+```
+
+```{r}
+#| echo: false
+#| message: false
+#| warning: false
+library(lme4)
+
+model_passer <- lmer(
+  xP ~ 1 + (1 | passer_id),
+  data = passer_model_df
+)
+```
+
+```{r, message = FALSE}
+#| echo: false
+league_avg_xP <- mean(shots_model_df$xP, na.rm = TRUE)
+
+passer_summary <- passer_model_df %>%
+  group_by(passer_id) %>%
+  summarise(
+    n_shots = n(),
+    avg_xP = mean(xP, na.rm = TRUE),
+    avg_xP_above_avg = avg_xP - league_avg_xP,
+    .groups = "drop"
+  )
+
+passer_effects <- ranef(model_passer)$passer_id %>%
+  as.data.frame() %>%
+  rename(effect = `(Intercept)`)
+
+passer_effects$passer_id <- rownames(ranef(model_passer)$passer_id)
+
+re <- ranef(model_passer, condVar = TRUE)
+
+passer_effects <- re$passer_id %>%
+  as.data.frame() %>%
+  rename(effect = `(Intercept)`)
+
+passer_effects$passer_id <- rownames(re$passer_id)
+
+post_var <- attr(re$passer_id, "postVar")
+passer_effects$se <- sqrt(post_var[1, 1, ])
+
+passer_effects <- passer_effects %>%
+  mutate(
+    lower_95 = effect - 1.96 * se,
+    upper_95 = effect + 1.96 * se
+  )
+
+passer_lookup <- passer_lookup %>%
+  mutate(passer_id = as.character(passer_id))
+
+passer_summary <- passer_summary %>%
+  mutate(passer_id = as.character(passer_id))
+
+passer_effects <- passer_effects %>%
+  mutate(passer_id = as.character(passer_id))
+
+passer_effects <- passer_effects %>%
+  left_join(passer_lookup, by = "passer_id") %>%
+  left_join(passer_summary, by = "passer_id")
+
+top_5 <- passer_effects %>%
+  arrange(desc(effect)) %>%
+  slice_head(n = 5) %>%
+  select(passer_name, effect, lower_95, upper_95, n_shots, avg_xP, avg_xP_above_avg)
+
+bottom_5 <- passer_effects %>%
+  arrange(effect) %>%
+  slice_head(n = 5) %>%
+  select(passer_name, effect, lower_95, upper_95, n_shots, avg_xP, avg_xP_above_avg)
+
+var_comp <- as.data.frame(VarCorr(model_passer))
+
+var_passer <- var_comp$vcov[var_comp$grp == "passer_id"]
+
+var_resid <- var_comp$vcov[var_comp$grp == "Residual"]
+
+ICC <- var_passer / (var_passer + var_resid)
+```
+
+```{r}
+#| echo: false
+#| message: false
+#| warning: false
+#| include: true
+#| tbl-cap: "Variance decomposition of the multilevel model"
+
+library(knitr)
+
+var_comp <- data.frame(
+  Component = c("Passer Variance", "Residual Variance", "ICC"),
+  Value = c(0.00020, 0.0145, ICC)
+)
+
+kable(var_comp, digits = 5)
+```
+
+The multilevel model indicates that most of the variation in expected shot quality occurs at the shot level rather than the player level. As shown in table 1, the estimated variance of the passer effects is about $0.00020$, compared to a residual variance of about $0.0145$. This means that less than $2\%$ of the total variation in expected points is accounted for by differences between passers, with it mostly driven by shot-level factors. The ICC is approximately 0.0137, indicating that only about 1.37% of the variation in expected points is due to passer-level differences, which further confirms that shot-level factors dominate variation in shot quality.
+
+```{r, message = FALSE}
+#| echo: false
+#| include: true
+
+kable(top_5, digits = 3, caption = "Top Passers by Expected Points Added")
+
+kable(bottom_5, digits = 3, caption = "Bottom Passers by Expected Points Added")
+```
+
+Even though the variance is small, the model finds meaningful differences across players. The league average expected points per assisted shot is about $1.10$, and estimated passer effects indicate that top players generate shots about $0.02$--$0.03$ above this average. For example, Jalen Suggs has an effect of approximately $+0.030$, while Trae Young, with a larger sample of $829$ assisted shots, has an effect of about $+0.028$. Other players such as Victor Wembanyama and Chet Holmgren fall within this range. At the lower end, Tyus Jones has an effect of approximately $-0.039$, and Monte Morris is around $-0.031$, implying a gap of about $0.05$--$0.07$ expected points per shot, which becomes meaningful over many possessions.
+
+These results extend earlier findings on possession events. The logistic regression showed that turnovers and rebounds are associated with higher shot success probabilities, with turnovers increasing the odds of a made shot by roughly $35%$--$40%$ percent after controlling for distance. The multilevel model shows that, even within these contexts, players differ slightly in shot quality, but this variation is much smaller than overall shot-level variation. This suggests that possession context is a much stronger determinant of shot quality than individual passing ability.
+
+```{r}
+#| echo: false
+#| message: false
+#| warning: false
+#| include: true
+#| fig-cap: "Distribution of passer effects from the multilevel model"
+#| fig-width: 4
+#| fig-height: 3
+
+library(ggplot2)
+
+ggplot(passer_effects, aes(x = effect)) +
+  geom_histogram(bins = 30) +
+  labs(
+    title = "Distribution of Passer Effects",
+    x = "Effect on Expected Points",
+    y = "Count"
+  )
+```
+
+We see uncertainty in the variance components and the use of partial pooling. The estimated standard deviation of passer effects is approximately $0.014$, indicating that most players lie within a narrow band around the league average. As shown in Figure 1, the distribution of passer effects is tightly centered around zero, with most players clustered within a small range, reinforcing that differences between players are modest and that most variation occurs at the shot level. The model shrinks estimates for players with smaller sample sizes toward the mean, reducing noise, so high-volume players such as Trae Young have more reliable estimates, while lower-volume players should be interpreted with more caution. Additionally, many confidence intervals overlap, suggesting that while differences exist, they are not always statistically significant. Overall, player-level effects are modest and should be interpreted within the broader variation driven by possession events and shot characteristics.
+
+# Model 3
+
+## Methods: Nonparametric Bootstrap for Shot Make Probability (Vivaan Shroff)
+
+To estimate the shot make probability for each previous possession event type and quantify uncertainty in these estimates, we use a nonparametric bootstrap approach. Let $Y_i$ denote whether shot $i$ is successful, where $Y_i = 1$ if the shot is made and $Y_i = 0$ otherwise. We assume $$Y_i \sim \text{Bernoulli}(p_k)$$ where $p_k = P(Y_i = 1 \mid \text{event group} = k)$ is the probability of a made shot for shots belonging to preceding event group $k \in \{\text{Other, Def\_Reb, Foul, Off\_Reb, Prev\_Shot, Turnover}\}$.
+
+The parameter of interest is $p_k$ for each group, as well as the contrast $\delta_k = p_k - p_{\text{Other}}$, which captures the difference in shot success probability relative to the baseline. The Other'' baseline represents possessions not cleanly attributed to a rebound, turnover, foul, or previous shot, which is a natural reference category for unstructured possessions.
+
+## Assumptions and Justification
+
+This approach relies on some assumptions. We assume that shot outcomes within an event group are exchangeable at the game level, which is the distribution of outcomes is stable across games after conditioning on event group. We also assume that the observed shot make rate is a consistent estimator of $p_k$, and that the bootstrap distribution of the sample mean approximates the true sampling distribution of $\hat{p}_k$. The nonparametric bootstrap is an appropriate choice here because we do not wish to impose a parametric model on the relationship between preceding events and shot success. It allows us to estimate uncertainty directly from the data without distributional assumptions beyond exchangeability. Compared to logistic regression, this approach is more transparent and easier to interpret when the primary goal is estimating and comparing group-level make rates rather than adjusting for covariates.
+
+## Uncertainty Quantification
+
+A key methodological consideration is the dependence structure of the data. Shots within the same game are not independent, but they share the same teams, game pace, and defensive context. To account for this, we perform the bootstrap by resampling at the game level rather than the shot level. Specifically, in each of $B = 20$ bootstrap iterations, we sample games with replacement from the full set of games, then concatenate all shots from the sampled games to form a bootstrap dataset. Within each bootstrap dataset, we recompute the sample mean $\hat{p}_k^{(b)}$ for each event group $k$, as well as the difference $\hat{\delta}_k^{(b)} = \hat{p}_k^{(b)} - \hat{p}_{\text{Other}}^{(b)}$. We then construct 95% percentile bootstrap confidence intervals as $\left[\hat{p}_{k,(0.025)},\, \hat{p}_{k,(0.975)}\right]$ across the $B$ bootstrap samples. This approach is valid when the statistic of interest is smooth and the bootstrap distribution is approximately symmetric, both of which are reasonable here given the large sample sizes within each group.
+
+## Model Comparison and Evaluation
+
+To evaluate whether differences across event groups are practically meaningful, we compare confidence intervals across groups. Groups whose intervals do not overlap with the other baseline interval are treated as exhibiting a statistically distinguishable difference in shot make probability. We also compute and visualize the contrast $\delta_k$ directly, which makes it straightforward to assess both the magnitude and uncertainty of each group's deviation from baseline. This descriptive bootstrap analysis complements the logistic regression model fitted by Hari, which controls for shot distance, shot type, and assist status. While the logistic regression adjusts for confounders, the bootstrap approach provides a direct, model-free estimate of raw differences in make probability across event groups, offering an accessible summary of the marginal relationship between possession context and shot success.
+
+## Results:
+
+```{r, message = FALSE}
+library(hoopR)
+library(tidyverse)
+
+pbp_df <- load_nba_pbp(seasons = 2025)
+```
+
+```{r, message = FALSE}
+nba_pbp_df <- pbp_df %>%
+  select(
+    game_id,
+    game_play_number,
+    sequence_number,
+    period_number,
+    clock_display_value,
+    type_text,
+    text,
+    shooting_play,
+    scoring_play,
+    score_value,
+    coordinate_x,
+    coordinate_y,
+    athlete_id_1,
+    athlete_id_2
+  ) %>%
+  arrange(game_id, sequence_number)
+```
+
+```{r, include = TRUE, message = FALSE}
+#| fig-width: 3
+#| fig-height: 4
+nba_pbp_df <- nba_pbp_df %>%
+  arrange(game_id, sequence_number) %>%
+  group_by(game_id) %>%
+  mutate(prev_event = lag(type_text)) %>%
+  ungroup()
+
+shots_df <- nba_pbp_df %>% filter(shooting_play == TRUE) %>% mutate(made = ifelse(scoring_play == TRUE & score_value > 0, 1, 0))
+
+shots_df <- shots_df %>% rename(shooter_id = athlete_id_1, passer_id = athlete_id_2)
+
+shots_df <- shots_df %>%
+  filter(!grepl("Free Throw", type_text))
+
+shots_df <- shots_df %>%
+  mutate(prev_is_shot = grepl("Shot|Layup|Dunk", prev_event))
+
+shots_df <- shots_df %>%
+  mutate(prev_event_group = case_when(
+    grepl("Offensive Rebound", prev_event) |
+    grepl("Putback", type_text) ~ "Off_Reb",
+    grepl("Defensive Rebound", prev_event) ~ "Def_Reb",
+    grepl("Turnover", prev_event) ~ "Turnover",
+    grepl("Foul", prev_event) ~ "Foul",
+    grepl("Shot|Layup|Dunk", prev_event) ~ "Prev_Shot",
+    TRUE ~ "Other"
+  ))
+
+shots_df <- shots_df %>% mutate(assisted = ifelse(!is.na(passer_id), 1, 0))
+
+shots_df <- shots_df %>%
+mutate(dist_hoop1 = sqrt((coordinate_x - 41.75)^2 + coordinate_y^2), dist_hoop2 = sqrt((coordinate_x + 41.75)^2 + coordinate_y^2), shot_distance = pmin(dist_hoop1, dist_hoop2))
+```
+
+```{r, include = TRUE, message = FALSE}
+#| fig-width: 3
+#| fig-height: 4
+shots_df <- shots_df %>%
+  mutate(prev_event_group = factor(prev_event_group), prev_event_group = relevel(prev_event_group, ref = "Other"))
+
+levels(shots_df$prev_event_group)
+table(shots_df$prev_event_group)
+observed_probs <- shots_df %>% group_by(prev_event_group) %>% summarize(n = n(), make_prob = mean(made), .groups = "drop")
+observed_probs
+
+```
+
+```{r, cache = TRUE, message = FALSE}
+set.seed(460)
+
+game_ids <- unique(shots_df$game_id)
+boot_results <- vector("list", 20)
+
+for (b in 1:20) {
+  sampled_games <- sample(game_ids, size = length(game_ids), replace = TRUE)
+  
+  boot_df <- map_dfr(sampled_games, function(g) {
+    shots_df %>% filter(game_id == g)})
+  
+  boot_summary <- boot_df %>% group_by(prev_event_group) %>% summarize(boot_make_prob = mean(made), .groups = "drop") %>% mutate(bootstrap_iter = b)
+  
+  boot_results[[b]] <- boot_summary
+}
+
+boot_results_df <- bind_rows(boot_results)
+
+head(boot_results_df)
+```
+
+```{r, include = TRUE, message = FALSE}
+#| fig-width: 3
+#| fig-height: 4
+bootstrap_ci <- boot_results_df %>%
+  group_by(prev_event_group) %>%
+  summarize(boot_mean = mean(boot_make_prob), ci_lower = quantile(boot_make_prob, 0.025), ci_upper = quantile(boot_make_prob, 0.975), .groups = "drop")
+
+bootstrap_summary <- observed_probs %>% left_join(bootstrap_ci, by = "prev_event_group") %>% arrange(desc(make_prob))
+
+bootstrap_summary
+
+ggplot(bootstrap_summary, aes(x = reorder(prev_event_group, make_prob), y = make_prob)) + geom_point(size = 2) + geom_errorbar(aes(ymin = ci_lower, ymax = ci_upper), width = 0.15) + coord_flip() + labs(title = "Shot Make Probability by Immediately Preceding Event", x = "Preceding Group", y = "Estimated probability") + theme_minimal()
+```
+
+```{r, cache = TRUE, include = TRUE, message = FALSE}
+
+set.seed(460)
+
+game_ids <- unique(shots_df$game_id)
+diff_results <- vector("list", 20)
+
+for (b in 1:20) {
+  sampled_games <- sample(game_ids, size = length(game_ids), replace = TRUE)
+  
+  boot_df <- map_dfr(sampled_games, function(g) {
+    shots_df %>% filter(game_id == g)
+  })
+  
+  temp <- boot_df %>%
+    group_by(prev_event_group) %>%
+    summarize(boot_make_prob = mean(made), .groups = "drop")
+  
+  other_prob <- temp %>%
+    filter(prev_event_group == "Other") %>%
+    pull(boot_make_prob)
+  
+  temp <- temp %>%
+    mutate(
+      diff_from_other = boot_make_prob - other_prob,
+      bootstrap_iter = b
+    )
+  
+  diff_results[[b]] <- temp
+}
+
+boot_diff_df <- bind_rows(diff_results)
+
+diff_summary <- boot_diff_df %>%
+  group_by(prev_event_group) %>%
+  summarize(
+    mean_diff = mean(diff_from_other),
+    ci_lower = quantile(diff_from_other, 0.025),
+    ci_upper = quantile(diff_from_other, 0.975),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(mean_diff))
+
+diff_summary
+
+ggplot(diff_summary, aes(x = reorder(prev_event_group, mean_diff), y = mean_diff)) +
+  geom_point(size = 2) +
+  geom_errorbar(aes(ymin = ci_lower, ymax = ci_upper), width = 0.15) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  coord_flip() +
+  labs(
+    title = "Difference in Make Probability Relative to 'Other'",
+    x = "Preceding Group",
+    y = "Difference in probability"
+  ) +
+  theme_minimal()
+```
+
+## Discussion
+
+This project investigated how the type of immediately preceding possession event influences shot success in NBA play-by-play data. Across three complementary modeling approaches, we find consistent evidence that possession context meaningfully shapes shot outcomes.
+
+The most striking finding is the strong association between turnovers and offensive rebounds and elevated shot success. The bootstrap analysis shows shots following turnovers have a make probability roughly 10 percentage points above the other baseline, with offensive rebounds approximately 7.6 points higher. The logistic regression corroborates this after controlling for shot distance, shot type, and assist status, turnovers are associated with odds of a made shot more than three times the baseline. This is intuitive: turnovers often create fast-break opportunities against disorganized defenses, while offensive rebounds generate high-quality second-chance attempts near the basket. By contrast, fouls show little to no effect, consistent with play resuming in an organized half-court setting after a stoppage.
+
+The multilevel model extends these findings by asking whether individual passers differ in the shot quality they generate. The answer is yes, but modestly: passer-level effects account for less than 2% of total variation in expected shot quality. The gap between the best and worst passers is roughly 0.05-0.07 expected points per shot, which is meaningful over a full season, but small relative to the influence of possession event type itself.
+
+## Limitations
+
+Several limitations should be noted. Our logistic regression treats shots as conditionally independent given covariates, though within-game dependence may still lead to underestimated standard errors despite game-level cross-validation. The model also does not account for defender proximity, shot clock, or lineup context, all of which likely influence shot success and may be confounded with preceding event type. The multilevel model captures passer effects only on observed assisted shots and cannot account for off-ball movement, missed passing opportunities, or defensive attention drawn by a passer. Finally, restricting our analysis to the 2024-25 season limits generalizability across different team styles and injury contexts.
+
+## Future Work
+
+Incorporating tracking data, such as defender distance and shot-clock time, would allow for richer controls and a cleaner causal interpretation of possession context effects. Ajoint hierarchical model accounting for shooter identity, passer identity, and possession event type simultaneously could better disentangle these sources of variation. Extending the analysis to multiple seasons would improve the stability of player-level estimates and allow for longitudinal study of how passer tendencies evolve over time.
