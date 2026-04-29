@@ -1,31 +1,3 @@
----
-title: "The Impact of Possession Context on Shot Success in NBA Play-by-Play Data"
-
-author:
-  - name: Hariharan Manikandamurthy
-  - name: Saahil Lathi
-  - name: Vivaan Shroff
-
-format:
-  pdf:
-    geometry: margin=0.5in
-    fontsize: 10pt
-    classoption:
-      - compact
-
-header-includes:
-  - \setlength{\parskip}{0pt}
-  - \setlength{\parindent}{0pt}
-
-execute: 
-  echo: false
-  message: false
-  warning: false
-  include: false
-
-editor: visual
----
-
 \section{Introduction}
 
 Shot-making is a fundamental component of basketball performance, yet the factors that influence success extend beyond the shot itself. The sequence of events leading up to a shot can shape both its quality and the defensive context in which it is taken. For example, shots following turnovers or offensive rebounds often occur in less organized defensive settings, while those following fouls or stoppages tend to occur in more structured situations.
@@ -95,17 +67,13 @@ shots_df <- shots_df %>%
 shots_df <- shots_df %>%
   mutate(prev_event_group = case_when(
     
-    # Offensive rebound → second chance shots
     grepl("Offensive Rebound", prev_event) |
       grepl("Putback", type_text) ~ "Off_Reb",
     
-    # Defensive rebound → transition start
     grepl("Defensive Rebound", prev_event) ~ "Def_Reb",
-    
-    # Turnovers (all variants)
+
     grepl("Turnover", prev_event) ~ "Turnover",
     
-    # Fouls / stoppage events
     grepl("Foul", prev_event) ~ "Foul",
     
     grepl("Shot|Layup|Dunk", prev_event) ~ "Prev_Shot",
@@ -406,6 +374,7 @@ model_table <- model_table %>%
 kable(
   model_table,
   digits = 3,
+  caption = "Logistic Regression Results"
 )
 ```
 
@@ -1046,6 +1015,8 @@ ggplot(diff_summary, aes(x = reorder(prev_event_group, mean_diff), y = mean_diff
   ) +
   theme_minimal()
 ```
+
+As seen above, shot make probability varies a lot across preceding event types. Shots following turnovers have the highest make probability at 53.7% (95% CI: \[53.3%, 54.2%\]), followed by offensive rebounds at 51.1% (\[50.5%, 51.6%\]), both well above the Other baseline of 43.4%. The contrasts relative to baseline show that turnovers are associated with a +10.3 percentage point increase (\[+9.6, +10.8\]) and offensive rebounds +7.6 points (\[+7.1, +8.2\]), with both confidence intervals lying entirely above zero, indicating these differences are statistically robust. Fouls, on the other hand, show almost no effect, with a contrast of -0.9 points and an interval of \[-1.8, +0.5\] that crosses 0 which is no different from the baseline. These results provide model-free confirmation that possession context shapes shot success that much, and that the differences are not simply measured by shot distance or type.
 
 ## Discussion
 
